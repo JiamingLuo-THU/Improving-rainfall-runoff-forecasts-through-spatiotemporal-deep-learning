@@ -21,7 +21,7 @@ config = {
     'feature_cols'   : ['prcp','srad','swe','tmax','tmin','vp'],
     'label_col'      : 'discharge',
     'qc_flag_col'    : 'qc_flag',
-    'train_size_n'   : 366 * 14,
+    'train_size_n'   : 366 * 15,
     'valid_size_n'   : 366 * 4,
     'batch_size'     : 256,         # Baseline
     'time_window'    : 21,
@@ -41,6 +41,7 @@ config = {
     'use_self'       : True,
     # 路径（★ 仅固定 processed_dir；其余三者在每个“组合”里动态生成）
     'processed_dir'  : os.path.join(BASE_DIR, 'processed_npz'),
+    'daymet_dir'     : os.path.join(os.path.dirname(__file__), '..', 'ConvLSTM', 'Data_by_Station'),
     'input_data_dir' : 'LSTM_Data_with_Area_and_prep'
 }
 
@@ -178,8 +179,13 @@ def plot_metrics(obs, pred, name, metrics, save_path):
 def prepare_data_from_excel(path, cfg):
     basin = os.path.basename(os.path.dirname(path))
     site_no = os.path.splitext(os.path.basename(path))[0]
-    npz_path = os.path.join(cfg['processed_dir'], f"{basin}_{site_no}.npz")
-    if os.path.exists(npz_path):
+    n_tr, n_val = cfg['train_size_n'], cfg['valid_size_n']
+    tw, hor = cfg['time_window'], cfg['horizon']
+    daymet_files = [os.path.join(cfg['daymet_dir'], basin, site_no, f"{var}.npz")
+                    for var in cfg['feature_cols']]
+    # Keep old Excel-only splits out of the aligned cache.
+    npz_path = os.path.join(cfg['processed_dir'], f"{basin}_{site_no}_daymet_{n_tr}_{n_val}_{tw}_{hor}.npz")
+    if os.path.exists(npz_path) and os.path.getmtime(npz_path) >= max(map(os.path.getmtime, [path, *daymet_files])):
         arr = np.load(npz_path)
         train_X, train_y = arr['train_X'], arr['train_y']
         val_X,   val_y   = arr['val_X'],   arr['val_y']
@@ -190,20 +196,28 @@ def prepare_data_from_excel(path, cfg):
         df = pd.read_excel(path, engine='openpyxl')
         area   = df.loc[0, 'Area']
         precip = df.loc[0, 'Precipitation']
-        flags  = df[cfg['qc_flag_col']].astype(str).values
+        # Use ConvLSTM's sorted date intersection before windowing or filtering targets.
+        date_col = {c.lower(): c for c in df.columns}['date']
+        df = df.set_index(pd.to_datetime(df[date_col]).dt.floor('D'))
+        df = df[~df.index.duplicated(keep='last')]
+        common = df.index
+        for file in daymet_files:
+            with np.load(file) as z:
+                common = common.intersection(pd.to_datetime(z['dates']).floor('D'))
+        if common.empty:
+            raise ValueError(f"No common Excel and Daymet dates for {site_no}.")
+        df = df.loc[common.sort_values()]
+        flags  = df[cfg['qc_flag_col']].astype(str).str.upper().values
         raw_X  = df[cfg['feature_cols']].values.astype(float)
         raw_q  = df[cfg['label_col']].values.astype(float)
 
         q_norm = normalize_discharge(raw_q, area, precip)
         q_star = transform_var(q_norm).reshape(-1, 1)
 
-        n_tr = cfg['train_size_n']
-        n_val = cfg['valid_size_n']
         n_all = len(raw_X)
-        tw, hor = cfg['time_window'], cfg['horizon']
 
-        sx = StandardScaler().fit(raw_X[:(n_tr+tw)])
-        valid_q = q_star[:(n_tr+tw)][flags[:(n_tr+tw)] != 'M']
+        sx = StandardScaler().fit(raw_X[:n_tr])
+        valid_q = q_star[:n_tr][flags[:n_tr] != 'M']
         sy = StandardScaler().fit(valid_q)
 
         X_all_s = sx.transform(raw_X) if sx else np.empty((n_all,0))
